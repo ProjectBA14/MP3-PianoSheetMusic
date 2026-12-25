@@ -1,0 +1,18 @@
+# Generated outputs
+output/
+
+# Markdown docs (excluded per request)
+*.md
+
+# Caches & Python artifacts
+cache/
+.cache/
+.pytest_cache/
+__pycache__/
+*.py[cod]
+
+# Local test audio & copyrighted reference sheets
+SongToTestWith/
+SongsToTestWith/
+Sheets/
+benchmark/

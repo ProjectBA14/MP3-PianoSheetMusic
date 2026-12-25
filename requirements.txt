@@ -1,0 +1,24 @@
+# Core Symbolic & Music Engraving
+music21>=9.1.0
+pretty_midi>=0.2.10
+verovio>=4.0.0
+
+# Audio & DSP
+numpy>=1.26.0
+scipy>=1.11.0
+librosa>=0.10.1
+soundfile>=0.12.1
+
+# PDF Fallback (SVG -> PDF)
+svglib>=1.5.1
+reportlab>=4.0.0
+
+# Deep Learning Separation & Transcription (Optional heavy backends; graceful fallback if absent)
+torch>=2.1.0
+torchaudio>=2.1.0
+# demucs>=4.0.1
+# basic-pitch>=0.3.0
+# piano-transcription-inference>=0.0.5
+
+# Testing
+pytest>=8.0.0
