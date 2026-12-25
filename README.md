@@ -1,0 +1,263 @@
+# MP3-to-Piano Sheet Music Converter
+
+[![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-blue.svg)](https://www.python.org/downloads/)
+[![Tests](https://img.shields.io/badge/pytest-24%20passed-brightgreen.svg)](#running-tests)
+[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20CPU%20Ready-lightgrey.svg)](#installation)
+
+An end-to-end Python pipeline and desktop GUI that converts **`.mp3` / `.wav` files** and **YouTube URLs** into publication-grade **Grand Staff piano sheet music** (`.pdf` and `.mxl`) with ASCII-safe keyboard chord symbols above the treble staff, plus a faithful playable `.mid` file.
+
+---
+
+## Table of Contents
+
+- [Overview & Deliverables](#overview--deliverables)
+- [How It Works (Pipeline Architecture)](#how-it-works-pipeline-architecture)
+- [Why It Works: Key Engineering Decisions](#why-it-works-key-engineering-decisions)
+- [Improvements Made Over Naive Audio-to-Score Pipelines](#improvements-made-over-naive-audio-to-score-pipelines)
+- [Features](#features)
+- [Installation](#installation)
+- [Usage](#usage)
+- [Project Structure](#project-structure)
+- [Running Tests](#running-tests)
+- [Current Status & Roadmap](#current-status--roadmap)
+
+---
+
+## Overview & Deliverables
+
+Every conversion run generates a **clean, versioned deliverable set** (`<clean_name>_v<N>.*`) with zero leftover temporary files (`.svg`, `.png`, `.html`, `.jpg`) in the output folder:
+
+| Output | Purpose | Details |
+| :--- | :--- | :--- |
+| **`<name>_v<N>.pdf`** | Printable sheet music | Grand Staff (Treble + Bass), key/time signature, chord symbols, dynamics, `Ped. *`, `8va`/`8vb`, rolled-chord marks. Verified programmatically to be non-blank. |
+| **`<name>_v<N>.mxl`** | Editable notation | Compressed MusicXML for MuseScore, Dorico, Finale, or Sibelius—also usable with the `transform` CLI without re-transcribing. |
+| **`<name>_v<N>.mid`** | Practice / playback MIDI | In original-mode conversions, exported directly from the de-cluttered neural MIDI preserving real velocities, rubato timing, full `A0–C8` pitch range, and `CC64` sustain pedal events. |
+
+---
+
+## How It Works (Pipeline Architecture)
+
+The converter separates **acoustic extraction**, **symbolic notation hygiene**, **harmonic/structural analysis**, and **engraving** into distinct, cache-friendly stages:
+
+```mermaid
+flowchart TD
+    A["Input: MP3 / WAV / YouTube URL"] --> B{"Raw MIDI Cache Hit?"}
+    B -- Yes --> F["Pre-Quantization De-Clutterer\n(40ms roll clustering, velocity gate,\nblip & overtone removal)"]
+    B -- No --> C{"Auto-Detect Mode\n(solo_piano vs full_mix)"}
+    C -- Solo Piano --> D["ByteDance PianoTranscription\n(Notes + Velocities + CC64 Pedal)"]
+    C -- Full Mix --> E["Demucs htdemucs_6s Stem Separation\n(vocals, bass, piano, guitar, other, drums)\n→ Stem-Routed Transcription"]
+    D --> F
+    E --> F
+    F --> G["Quantizer & Key Detector\n(per-8-bar phase alignment,\nfull-stream key detection)"]
+    G --> H["Cleaner & Two-Pass Voice Splitter\n(RH/LH split, hand-span re-routing,\nhomophonic-safe Voice 1/2, ottava)"]
+    H --> I["Chord Engine & Key-Change Tracker\n(Beat 1/3 chords, triad bias,\nsustained modulations)"]
+    I --> J["Expressive Notation & Form\n(dynamics, accents, arpeggios,\ndebounced Ped. *, optional repeats)"]
+    J --> K{"Post-Processing\n(transpose / human-playable / simplify)"}
+    K --> L["Exporter & Verification\n(.mxl, .mid, .pdf + PyMuPDF pixel check)"]
+```
+
+### Stage-by-Stage Flow
+
+1. **Input & Caching (`src/audio/youtube_fetcher.py`, `src/audio/transcriber.py`)**
+   - YouTube links automatically strip radio/playlist parameters (`&list=RD...&start_radio=1`) and download a single track using `yt-dlp` (`bestaudio/best`).
+   - Raw neural transcription outputs (`*_raw.mid`, `*_pedal.json`, `*_features.npz`) are cached by file hash so subsequent symbolic/engraving runs finish in ~10 seconds unless `--retranscribe` is passed.
+
+2. **Routing & Transcription (`src/audio/separator.py`, `src/audio/transcriber.py`)**
+   - In `--mode auto`, harmonic-to-percussive analysis (`librosa.effects.hpss`) distinguishes solo piano recordings from full-band mixes.
+   - **Solo piano** bypasses Demucs completely so zero piano energy is lost across stems, transcribing straight through ByteDance's `piano_transcription_inference` (PyTorch, CPU-ready).
+   - **Full-mix songs** run Demucs `htdemucs_6s` (cached on disk) and route isolated stems (`vocals`/`bass` via `pyin`, isolated `piano` via ByteDance).
+
+3. **Pre-Quantization De-Cluttering (`src/symbolic/cleaner.py`)**
+   - Detects expressive **rolled chords** (`18ms–100ms` staggered attacks, `>= 3` pitches) before collapsing chord jitter (`<= 40ms`).
+   - Removes quiet ghost notes (`velocity < 22` or `< max(18, 0.28 × local_2bar_mean)`), micro-blips (`< 55ms`), and harmonic overtone spikes (`+12`, `+19`, `+24` semitones).
+
+4. **Windowed Quantization & Key Detection (`src/symbolic/quantizer.py`)**
+   - Tracks beats with `librosa` and computes **per-8-bar onset phase shifts** so expressive rubato doesn't cause a global drift into leading 16th rests.
+   - Applies the exact same windowed shift to both note start and end times, enabling 16th-note resolution only when `>= 3` consecutive rapid onset gaps occur.
+   - Detects the initial key signature on the **full, un-pruned note stream** before voice splitting.
+
+5. **Hand Splitting, Voice Separation & Cleanup (`src/symbolic/voice_splitter.py`, `src/symbolic/cleaner.py`)**
+   - Two-pass RH/LH assignment respects a pitch floor (`C4` / MIDI 60) and re-routes wide simultaneous RH clusters (`> 12` semitones) down to the Left Hand instead of deleting notes.
+   - Homophonic-safe Voice 1 / Voice 2 splitting only creates a second treble voice when events **genuinely overlap in time**, eliminating orphan rests.
+   - Cleans micro-rests, splits awkward durations cleanly across mid-bar boundaries (zero triple-dotted notes), respells notes to the active key's sharp/flat polarity, and applies `8va`/`8vb` ottava brackets **after** all note mutations.
+
+6. **Chord Symbols & Mid-Song Key Changes (`src/symbolic/chord_engine.py`)**
+   - Scores chord candidates with triad bias (`""` / `"m"` preferred over passing-tone `sus4`), Beat-1/3 placement, and duration-gated slash bass (`>= 1.0` quarter-note on strong beats or true pedal points).
+   - Tracks sustained (`>= 4` bars) mid-song modulations and inserts new `KeySignature` objects on both staves.
+
+7. **Expressive Markings, Repeats & Playability (`src/symbolic/expressive.py`, `repeat_finder.py`, `simplifier.py`, `transposer.py`)**
+   - Adds relative dynamics (`p`–`ff`), restrained accents, arpeggio wavy-line marks on detected rolled chords, and a debounced (`>= 250ms`) `Ped. *` **boolean state machine** that accounts for trimmed leading bars and phase shifts.
+   - Optional repeat compression (`|: :|`), synchronized transposition (notes + key + chord symbols in lockstep), **Human-Playable Guarantee** (`<= 1` octave hand span, `<= 3` notes/hand, smoothed leaps), and difficulty simplification (`intermediate`, `beginner`).
+
+8. **Engraving & Verification (`src/engraving/exporter.py`)**
+   - Priority PDF backend chain: **MuseScore CLI → LilyPond → Verovio + Headless Edge (`msedge.exe --headless=new`) → CairoSVG**.
+   - Opens every generated `.pdf` with PyMuPDF (`fitz`) and asserts non-white pixel coverage so blank-staff font-stripping bugs fail loudly instead of silently shipping an empty PDF.
+
+---
+
+## Why It Works: Key Engineering Decisions
+
+- **Neural MIDI ≠ Printable Sheet Music:** Raw transcription captures real acoustics (rubato, rolled chords, overtones, pedal bleed). Separating *de-cluttering* (in seconds) from *quantization* (in beats) prevents rounding errors from turning expressive performances into unreadable 32nd-note clusters.
+- **Direct MIDI Export Keeps Musicality:** Exporting `.mid` from `music21` flattens rubato, drops `CC64` sustain pedal events, and plays chord symbols as robotic block chords. Bypassing `music21` for original-mode `.mid` export preserves the actual performance.
+- **Full 88-Key Range for Solo Piano:** Register folding (`A1–C6`) destroys high sparkling intros and deep bass octaves on piano arrangements. Solo piano mode preserves `A0–C8` and uses `8va`/`8vb` markings for readability instead.
+- **Cache-First Architecture:** Running ByteDance on CPU takes minutes per track; caching raw MIDI/pedal events lets you iterate on engraving, transposition, chords, or difficulty in seconds.
+
+---
+
+## Improvements Made Over Naive Audio-to-Score Pipelines
+
+| Problem Encountered | Root Cause | Fix Implemented |
+| :--- | :--- | :--- |
+| **Blank PDF pages (only text visible)** | `svglib` / `reportlab` stripped Verovio's embedded `@font-face` SMuFL music fonts (`Leipzig`). | Switched to MuseScore/LilyPond or **Verovio + Headless Edge**, plus mandatory PyMuPDF non-blank pixel verification. |
+| **All notes stacked on Beat 1** | `measure.remove(elem)` in `music21` reset `elem.offset` to `0.0` before reading it. | Capture `(float(e.offset), e)` before removal; only group notes into chords when quantized offsets match strictly. |
+| **Black boxes (`■`) on chords & titles** | Unsupported Unicode music symbols (`♯`, `♭`, `ø`, `°`, `／`) in MusicXML/Verovio. | Sanitize titles and chord labels to pure ASCII (`C#m7`, `Bbmaj7`, `F#m7b5`), converting flats to `-` internally for `music21`. |
+| **Global leading 16th-rest shift** | Single global beat offset drifted under expressive rubato. | Switched to per-8-bar windowed onset-phase alignment applied identically to both `start_q` and `end_q`. |
+| **Orphan Voice-2 rests in Treble staff** | Splitting homophonic `Chord → Note → Chord` sequences into two voices. | Only split Treble into Voice 1 / Voice 2 when note events genuinely overlap in time. |
+| **Robotic `.mid` with chord spam** | `music21` wrote `ChordSymbol` block chords and dropped `CC64` pedal events. | Write `.mid` directly from de-cluttered neural MIDI + `CC64` (and strip `ChordSymbol`s whenever exporting from a transformed score). |
+| **Passing-tone `sus4` & slash-chord spam** | Short melody notes on weak beats weighted too heavily. | Increased triad bonus (`0.22`), raised chord novelty threshold (`0.55`), restricted to Beat 1/3, and gated slash bass on `>= 1.0q` strong-beat bass notes. |
+| **Orphan `*` pedal releases** | Pedal timestamps weren't shifted after trimming empty intro bars. | Tracked `leading_bars_trimmed` and `phase_shift_quarters`, enforcing a strict `pedal_active` state machine. |
+| **Impossible hand stretches in RH** | Low accompaniment notes (`G4`/`A3`) bleeding into Treble alongside high melody notes. | Raised `melody_min_midi_pitch` to `60` (`C4`) and re-routed simultaneous RH clusters `> 12` semitones to LH. |
+| **Missing `8va` brackets** | Note-mutating passes ran *after* `Ottava` spanners were attached, breaking object references. | Moved `apply_ottava_brackets()` to execute **after** all note-mutating passes. |
+| **Flat-key `ChordSymbol` crashes** | `music21` expects `-` (`B-maj7`), not `b` (`bmaj7`). | Added `_to_music21_chord_label()` normalization prior to `ChordSymbol` construction. |
+| **Broken YouTube downloads** | Hardcoded format IDs fail when YouTube serves WebM/Opus; playlist URLs grab whole mixes. | Use `'format': 'bestaudio/best'`, `noplaylist=True`, strip `&list=RD...`, and fall back across `player_client` profiles. |
+
+---
+
+## Features
+
+- **Desktop GUI (`src/gui.py` / `launch_gui.bat`)** — Browse local audio or paste YouTube links, pick audio mode / difficulty / transpose / target key, toggle Human-Playable Guarantee (ON by default) and repeat compression, view live progress logs, and open the generated PDF or output folder.
+- **Standalone Post-Processing (`transform`)** — Transpose (`--transpose` / `--target-key`) or simplify (`--simplify intermediate|beginner`) any existing `.mxl` score without re-running audio transcription.
+- **Synchronized Transposition** — Shifts every piano note, key signature, and above-staff chord symbol in lockstep (no double-transposed slash-chord bass notes).
+- **Repeat Compression (`src/symbolic/repeat_finder.py`)** — Detects genuinely repeated 4- or 8-bar sections (`>= 98%` similarity, non-empty bars only) and adds `|: :|` brackets with validated `expandRepeats()` integrity.
+- **Human-Playable Guarantee** — Optional post-processing pass enforcing `<= 1` octave hand spans, `<= 3` notes per hand, and smoothed leaps.
+
+---
+
+## Installation
+
+### 1. Prerequisites
+- **Python 3.12+** (tested on Windows 10/11, Python `3.12.6`, CPU-only)
+- **FFmpeg** on `PATH` (required by `yt-dlp` and audio conversion)
+- **Microsoft Edge** (pre-installed on Windows; used automatically as a headless Verovio PDF renderer if MuseScore/LilyPond aren't installed)
+
+### 2. Clone & Install Core Dependencies
+```powershell
+git clone https://github.com/ProjectBA14/MP3-PianoSheetMusic.git
+cd MP3-PianoSheetMusic
+python -m pip install --upgrade pip
+pip install -r requirements.txt
+```
+
+### 3. Install Neural Transcription & Stem Separation Backends
+Uncomment or install these for real audio transcription (CPU works; CUDA GPU accelerates inference):
+```powershell
+pip install piano-transcription-inference audioread requests demucs
+```
+> **Note:** On the first solo-piano run, the ByteDance checkpoint (`note_F1=0.9677_pedal_F1=0.9186.pth`, ~172 MB) downloads automatically to `~/piano_transcription_inference_data/`.
+
+### 4. YouTube Support & PyMuPDF Verification
+```powershell
+pip install -U --pre "yt-dlp[default]"
+pip install pymupdf
+```
+
+### 5. Optional: Publication-Grade Local Engravers
+The exporter automatically uses **MuseScore 4/3** or **LilyPond** if found on `PATH` (or standard Windows install paths like `C:\Program Files\MuseScore 4\bin\MuseScore4.exe`), falling back gracefully to **Verovio + Headless Edge**.
+
+---
+
+## Usage
+
+### Desktop GUI
+Double-click `launch_gui.bat` or run:
+```powershell
+python -m src.gui
+```
+
+### CLI: Convert Local Audio or YouTube URL
+```powershell
+# Convert a local MP3 (auto-detects solo piano vs. full mix)
+python -m src.cli convert path/to/song.mp3 -o output/
+
+# Convert a YouTube URL with Human-Playable Guarantee enabled
+python -m src.cli convert "https://www.youtube.com/watch?v=VIDEO_ID" -o output/ --human-playable
+
+# Force solo-piano mode, transpose to G major, intermediate difficulty
+python -m src.cli convert path/to/song.mp3 -o output/ --mode solo_piano --target-key G --simplify intermediate
+
+# Force fresh re-transcription (bypass raw MIDI cache)
+python -m src.cli convert path/to/song.mp3 -o output/ --retranscribe
+```
+
+### CLI: Post-Process an Existing `.mxl` Score (Instant)
+```powershell
+python -m src.cli transform output/song_v1.mxl -o output/ --transpose 2 --simplify beginner
+```
+
+### CLI Options Reference (`convert`)
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `-o, --output-dir` | `output` | Destination folder for `.pdf`, `.mxl`, `.mid`. |
+| `--mode` | `auto` | `auto`, `solo_piano`, or `full_mix`. |
+| `--transpose` | `0` | Transpose score and chords by semitones. |
+| `--target-key` | `None` | Transpose to a target key (e.g., `G`, `Am`). |
+| `--simplify` | `original` | `original`, `intermediate`, or `beginner`. |
+| `--human-playable` | `False` | Cap hand spans (`<= 12` semitones), `<= 3` notes/hand, smooth leaps. |
+| `--no-repeats` | `False` | Disable repeat-bracket compression. |
+| `--force` | `False` | Bypass stem cache. |
+| `--retranscribe` | `False` | Bypass raw MIDI cache and re-run neural transcription. |
+| `--formats` | `mxl,mid,pdf` | Comma-separated output formats. |
+
+---
+
+## Project Structure
+
+```text
+MP3-PianoSheetMusic/
+├── launch_gui.bat              # Windows one-click GUI launcher
+├── requirements.txt            # Core & optional Python dependencies
+├── src/
+│   ├── config.py               # Centralized ConverterConfig thresholds & flags
+│   ├── cli.py                  # CLI & high-level pipeline orchestration
+│   ├── gui.py                  # Tkinter desktop GUI
+│   ├── audio/
+│   │   ├── separator.py        # Solo-piano detection & Demucs htdemucs_6s separation
+│   │   ├── transcriber.py      # ByteDance PianoTranscription, pyin stem routing & caching
+│   │   └── youtube_fetcher.py  # Single-track yt-dlp audio downloader & caching
+│   ├── symbolic/
+│   │   ├── cleaner.py          # De-cluttering, rolled chords, grid/rest cleanup, ottava
+│   │   ├── quantizer.py        # Windowed beat/phase alignment & full-stream key detection
+│   │   ├── voice_splitter.py   # Two-pass RH/LH split & homophonic-safe treble voices
+│   │   ├── chord_engine.py     # Chord symbol detection & mid-song key changes
+│   │   ├── expressive.py       # Dynamics, accents, arpeggios & debounced pedal marks
+│   │   ├── repeat_finder.py    # Measure-hashed repeat compression
+│   │   ├── transposer.py       # Synchronized note + key + chord transposition
+│   │   └── simplifier.py       # Human-playable guarantee & difficulty simplification
+│   └── engraving/
+│       └── exporter.py         # .mxl / faithful .mid / verified .pdf export & versioning
+└── tests/
+    ├── test_chord_engine.py
+    ├── test_cleaner_and_splitter.py
+    ├── test_repeats_transpose_simplify.py
+    └── test_e2e_pipeline.py
+```
+
+---
+
+## Running Tests
+
+```powershell
+python -m pytest -v
+```
+Covers de-cluttering, rolled-chord detection, windowed phase alignment, beat-1 chord-stacking regression, triple-dot elimination, hand-span re-routing, chord detection/triad bias, repeat validation, synchronized transposition, human-playability, and end-to-end pipeline export.
+
+---
+
+## Current Status & Roadmap
+
+- **Solo Piano (`--mode solo_piano` / auto-detected):** Mature and tested on complex real-world arrangements (*Grand Escape*, *Hikaru Nara*, *To the New World Beneath the Firmament Theme*).
+- **Full-Band Mixes (`--mode full_mix`):** Stem separation (`htdemucs_6s`) and mid-song key changes are wired in, with ongoing improvements planned:
+  - Drum-stem-anchored beat tracking for tighter tempo grids on rock/pop mixes
+  - Improved `pyin` onset splitting for isolated `vocals` and `bass` stems
+  - Incorporating `guitar` and `other` stems via beat-synced CQT chroma for fuller accompaniment harmony
+  - Optional `--export-stems` flag to export per-instrument MIDIs alongside the piano arrangement

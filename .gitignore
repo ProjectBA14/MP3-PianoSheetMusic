@@ -1,8 +1,9 @@
 # Generated outputs
 output/
 
-# Markdown docs (excluded per request)
+# Markdown docs (excluded except README.md)
 *.md
+!README.md
 
 # Caches & Python artifacts
 cache/
