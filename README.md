@@ -30,9 +30,10 @@ Every conversion run generates a **clean, versioned deliverable set** (`<clean_n
 
 | Output | Purpose | Details |
 | :--- | :--- | :--- |
-| **`<name>_v<N>.pdf`** | Printable sheet music | Grand Staff (Treble + Bass), key/time signature, chord symbols, dynamics, `Ped. *`, `8va`/`8vb`, rolled-chord marks. Verified programmatically to be non-blank. |
-| **`<name>_v<N>.mxl`** | Editable notation | Compressed MusicXML for MuseScore, Dorico, Finale, or Sibelius—also usable with the `transform` CLI without re-transcribing. |
-| **`<name>_v<N>.mid`** | Practice / playback MIDI | In original-mode conversions, exported directly from the de-cluttered neural MIDI preserving real velocities, rubato timing, full `A0–C8` pitch range, and `CC64` sustain pedal events. |
+| **`<name>_v<N>.pdf`** | Printable sheet music | Grand Staff (Treble + Bass), key/time signature, optional chord symbols (`--no-chords`), dynamics, clean `<pedal line="yes"/>` brackets, `8va`/`8vb`, rolled-chord marks, redundant `♮` signs stripped, trailing empty bars trimmed. Verified non-blank via PyMuPDF. |
+| **`<name>_v<N>.mxl`** | Editable notation | Compressed MusicXML with sanitized XML (pedal brackets, stripped redundant naturals, sounding-pitch `Ottava`) for MuseScore, Dorico, Finale, or Sibelius—also usable with `transform`. |
+| **`<name>_v<N>.mid`** | Practice / playback MIDI | Exported directly from the de-cluttered neural MIDI preserving real velocities, rubato timing, full `A0–C8` pitch range (solo piano), and `CC64` sustain pedal events. |
+| **`<name>_v<N>_grand_staff.mid`** | Editable 2-track MIDI | Pre-split `RightHand` + `LeftHand` (with `CC64`) generated directly from `PianoScoreIR` at sounding pitch for 1-click import into MuseScore, Dorico, or any DAW. |
 
 ---
 
@@ -46,15 +47,15 @@ flowchart TD
     B -- Yes --> F["Pre-Quantization De-Clutterer\n(40ms roll clustering, velocity gate,\nblip & overtone removal)"]
     B -- No --> C{"Auto-Detect Mode\n(solo_piano vs full_mix)"}
     C -- Solo Piano --> D["ByteDance PianoTranscription\n(Notes + Velocities + CC64 Pedal)"]
-    C -- Full Mix --> E["Demucs htdemucs_6s Stem Separation\n(vocals, bass, piano, guitar, other, drums)\n→ Stem-Routed Transcription"]
+    C -- Full Mix --> E["Pop2Piano (Primary, no essentia)\n(44.1 kHz, --composer style)\nFallback: Demucs htdemucs_ft + pyin + ByteDance"]
     D --> F
     E --> F
-    F --> G["Quantizer & Key Detector\n(per-8-bar phase alignment,\nfull-stream key detection)"]
+    F --> G["Canonical PianoScoreIR Builder\n(beat_tracker.py, windowed phase align,\nfull-stream key detection, cross-bar ties)"]
     G --> H["Cleaner & Two-Pass Voice Splitter\n(RH/LH split, hand-span re-routing,\nhomophonic-safe Voice 1/2, ottava)"]
-    H --> I["Chord Engine & Key-Change Tracker\n(Beat 1/3 chords, triad bias,\nsustained modulations)"]
-    I --> J["Expressive Notation & Form\n(dynamics, accents, arpeggios,\ndebounced Ped. *, optional repeats)"]
+    H --> I["Chord Engine & Key Hysteresis\n(fewest-accidental enharmonic keys,\nsustained modulations, optional --no-chords)"]
+    I --> J["Expressive Notation & Form\n(dynamics, accents, arpeggios,\ndebounced pedal brackets, optional repeats)"]
     J --> K{"Post-Processing\n(transpose / human-playable / simplify)"}
-    K --> L["Exporter & Verification\n(.mxl, .mid, .pdf + PyMuPDF pixel check)"]
+    K --> L["m21_adapter.py -> Exporter & Verify\n(.mxl, .mid, _grand_staff.mid, .pdf,\n--diagnostics, --export-stems)"]
 ```
 
 ### Stage-by-Stage Flow
@@ -65,8 +66,8 @@ flowchart TD
 
 2. **Routing & Transcription (`src/audio/separator.py`, `src/audio/transcriber.py`)**
    - In `--mode auto`, harmonic-to-percussive analysis (`librosa.effects.hpss`) distinguishes solo piano recordings from full-band mixes.
-   - **Solo piano** bypasses Demucs completely so zero piano energy is lost across stems, transcribing straight through ByteDance's `piano_transcription_inference` (PyTorch, CPU-ready).
-   - **Full-mix songs** run Demucs `htdemucs_6s` (cached on disk) and route isolated stems (`vocals`/`bass` via `pyin`, isolated `piano` via ByteDance).
+   - **Solo piano** bypasses separation completely and transcribes straight through ByteDance's `piano_transcription_inference` (PyTorch, CPU-ready; optional `transkun` via `--piano-backend transkun`).
+   - **Full-mix songs** default to **`sweetcocoa/pop2piano`** (`transformers`, `44.1 kHz` mono, `essentia`-free and `resampy`-free on Windows Python 3.12 CPU with beats injected from `beat_tracker.py` and selectable `--composer composer1`–`composer21`). If unavailable or failing, logs a `WARNING` and falls back to **`demucs` `htdemucs_ft`** + `pyin` (`vocals`/`bass`) + polyphonic `other.wav` + two-key silence/rest gate + consonance/clash filtering.
 
 3. **Pre-Quantization De-Cluttering (`src/symbolic/cleaner.py`)**
    - Detects expressive **rolled chords** (`18ms–100ms` staggered attacks, `>= 3` pitches) before collapsing chord jitter (`<= 40ms`).
@@ -198,15 +199,22 @@ python -m src.cli transform output/song_v1.mxl -o output/ --transpose 2 --simpli
 ### CLI Options Reference (`convert`)
 | Flag | Default | Description |
 | :--- | :--- | :--- |
-| `-o, --output-dir` | `output` | Destination folder for `.pdf`, `.mxl`, `.mid`. |
+| `-o, --output-dir` | `output` | Destination folder for `.pdf`, `.mxl`, `.mid`, `_grand_staff.mid`. |
 | `--mode` | `auto` | `auto`, `solo_piano`, or `full_mix`. |
+| `--separator-backend` | `auto` | `auto`, `audio_separator`, `demucs`, or `hpss`. |
+| `--piano-backend` | `bytedance` | `bytedance` or `transkun` (solo piano). |
+| `--fullmix-backend` | `pop2piano` | `pop2piano` (primary) or `demucs` (fallback). |
+| `--composer` | `composer1` | `Pop2Piano` style ID (`composer1`–`composer21`). |
+| `--no-chords` | `False` | Hide `ChordSymbol` text above the treble staff. |
 | `--transpose` | `0` | Transpose score and chords by semitones. |
 | `--target-key` | `None` | Transpose to a target key (e.g., `G`, `Am`). |
 | `--simplify` | `original` | `original`, `intermediate`, or `beginner`. |
-| `--human-playable` | `False` | Cap hand spans (`<= 12` semitones), `<= 3` notes/hand, smooth leaps. |
+| `--human-playable` | `False` | Cap hand spans (`<= 12` semitones), `<= 4` notes/hand, smooth leaps. |
 | `--no-repeats` | `False` | Disable repeat-bracket compression. |
-| `--force` | `False` | Bypass stem cache. |
+| `--force` | `False` | Bypass stem cache and duration guardrail (`900s`). |
 | `--retranscribe` | `False` | Bypass raw MIDI cache and re-run neural transcription. |
+| `--export-stems` | `False` | Export per-stem MIDIs under `<output_dir>/stems/`. |
+| `--diagnostics` | `False` | Write HTML/PNG piano-roll + flagged-bar audit report. |
 | `--formats` | `mxl,mid,pdf` | Comma-separated output formats. |
 
 ---
@@ -216,31 +224,32 @@ python -m src.cli transform output/song_v1.mxl -o output/ --transpose 2 --simpli
 ```text
 MP3-PianoSheetMusic/
 ├── launch_gui.bat              # Windows one-click GUI launcher
+├── CHANGELOG.md                # Release notes (v2.0)
 ├── requirements.txt            # Core & optional Python dependencies
 ├── src/
 │   ├── config.py               # Centralized ConverterConfig thresholds & flags
 │   ├── cli.py                  # CLI & high-level pipeline orchestration
-│   ├── gui.py                  # Tkinter desktop GUI
+│   ├── gui.py                  # Tkinter desktop GUI (with cancel_event & --no-chords)
 │   ├── audio/
-│   │   ├── separator.py        # Solo-piano detection & Demucs htdemucs_6s separation
-│   │   ├── transcriber.py      # ByteDance PianoTranscription, pyin stem routing & caching
-│   │   └── youtube_fetcher.py  # Single-track yt-dlp audio downloader & caching
+│   │   ├── beat_tracker.py     # beat_this / librosa time-varying beat & meter tracker
+│   │   ├── separator.py        # Multi-feature solo-piano router & SeparatorBackend
+│   │   ├── transcriber.py      # ByteDance, Pop2Piano (no essentia), pyin & caching
+│   │   └── youtube_fetcher.py  # ID-only yt-dlp audio downloader & metadata cache
 │   ├── symbolic/
-│   │   ├── cleaner.py          # De-cluttering, rolled chords, grid/rest cleanup, ottava
+│   │   ├── ir.py               # Canonical pure-Python PianoScoreIR dataclasses
+│   │   ├── cleaner.py          # De-cluttering, rolled chords, grid/rest trim, Ottava
 │   │   ├── quantizer.py        # Windowed beat/phase alignment & full-stream key detection
 │   │   ├── voice_splitter.py   # Two-pass RH/LH split & homophonic-safe treble voices
-│   │   ├── chord_engine.py     # Chord symbol detection & mid-song key changes
+│   │   ├── chord_engine.py     # Chord engine, enharmonic normalization & key hysteresis
 │   │   ├── expressive.py       # Dynamics, accents, arpeggios & debounced pedal marks
 │   │   ├── repeat_finder.py    # Measure-hashed repeat compression
 │   │   ├── transposer.py       # Synchronized note + key + chord transposition
 │   │   └── simplifier.py       # Human-playable guarantee & difficulty simplification
 │   └── engraving/
-│       └── exporter.py         # .mxl / faithful .mid / verified .pdf export & versioning
-└── tests/
-    ├── test_chord_engine.py
-    ├── test_cleaner_and_splitter.py
-    ├── test_repeats_transpose_simplify.py
-    └── test_e2e_pipeline.py
+│       ├── m21_adapter.py      # Isolated PianoScoreIR <-> music21 conversion boundary
+│       ├── exporter.py         # MusicXML sanitization, pedal brackets, .mxl/dual .mid/.pdf
+│       └── diagnostics.py      # --diagnostics HTML/PNG piano-roll + flagged-bar report
+└── tests/                      # 16 test files, 67 passing pytest tests
 ```
 
 ---
