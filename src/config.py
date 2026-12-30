@@ -30,7 +30,7 @@ class ConverterConfig:
     piano_backend: PianoBackendName = "bytedance"
     fullmix_backend: FullMixBackendName = "pop2piano"
     pop2piano_model_id: str = "sweetcocoa/pop2piano"
-    pop2piano_composer: str = "composer1"
+    pop2piano_composer: str = "composer20"
     pop2piano_sample_rate_hz: int = 44100
     pop2piano_chunk_bars: int = 16
     audio_chunk_sec: float = 300.0
