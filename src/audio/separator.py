@@ -55,24 +55,141 @@ def detect_compute_device() -> str:
         return "cpu"
 
 
-def is_solo_piano_track(audio_path: Path, sample_rate_hz: int = 22050) -> bool:
-    """Auto-detect whether an audio track is solo piano using filename hints and HPSS ratio."""
+def rms_normalize_dbfs(waveform: np.ndarray, target_dbfs: float = -18.0) -> np.ndarray:
+    """RMS-normalize an analysis copy of a waveform to target_dbfs (FR-2.1)."""
+    if waveform.size == 0:
+        return waveform.astype(np.float32)
+    rms = float(np.sqrt(np.mean(waveform.astype(np.float64) ** 2)))
+    if rms < 1e-8:
+        return waveform.astype(np.float32)
+    target_rms = 10.0 ** (target_dbfs / 20.0)
+    gain = min(20.0, target_rms / rms)
+    return np.clip(waveform * gain, -1.0, 1.0).astype(np.float32)
+
+
+def is_stem_active(stem_rms: float, mix_rms: float, config: ConverterConfig | None = None) -> bool:
+    """Scale-invariant mix-relative stem energy gate (FR-2.4)."""
+    active_config = config or ConverterConfig()
+    if mix_rms <= 1e-9:
+        return False
+    return (stem_rms / mix_rms) >= active_config.stem_active_ratio
+
+
+def select_separator_backend(
+    config: ConverterConfig | None = None,
+    is_cuda: bool | None = None,
+) -> str:
+    """Hardware-aware SeparatorBackend selection (FR-2.3)."""
+    active_config = config or ConverterConfig()
+    if active_config.separator_backend != "auto":
+        return active_config.separator_backend
+
+    cuda_ok = (detect_compute_device() == "cuda") if is_cuda is None else is_cuda
+    if cuda_ok:
+        try:
+            import audio_separator  # noqa: F401
+
+            return "audio_separator"
+        except ImportError:
+            logger.warning("audio-separator not installed on GPU; falling back to demucs (%s).", active_config.demucs_model_name)
+    try:
+        import demucs  # noqa: F401
+
+        return "demucs"
+    except ImportError:
+        logger.warning("demucs not installed; falling back to hpss stem separation.")
+        return "hpss"
+
+
+def score_solo_piano_confidence(
+    waveform: np.ndarray,
+    sample_rate_hz: int,
+    filename: str = "",
+    config: ConverterConfig | None = None,
+) -> tuple[bool, float, str]:
+    """Multi-feature solo-piano detector returning (is_solo, confidence, reason) (FR-2.2)."""
+    active_config = config or ConverterConfig()
+    lower_name = filename.lower()
+    if any(hint in lower_name for hint in ("[piano]", "solo piano", "piano cover", "piano version")):
+        logger.info("Solo-piano filename hint detected in '%s'.", filename)
+        return True, 0.95, "filename_hint"
+
+    if waveform.size == 0:
+        return False, 0.0, "empty_waveform"
+
+    norm_wave = rms_normalize_dbfs(waveform, target_dbfs=active_config.analysis_target_dbfs)
+    max_samples = min(norm_wave.size, sample_rate_hz * 45)
+    snippet = norm_wave[:max_samples]
+
+    harmonic, percussive = librosa.effects.hpss(snippet)
+    harm_rms = float(np.sqrt(np.mean(harmonic ** 2)))
+    perc_rms = float(np.sqrt(np.mean(percussive ** 2)))
+    hpss_ratio = harm_rms / (perc_rms + 1e-9)
+    hpss_score = float(np.clip((hpss_ratio - 1.0) / max(1.0, active_config.solo_piano_hpss_threshold - 1.0), 0.0, 1.0))
+
+    # Sub-bass energy ratio (< 90 Hz) — pop/rock kick+bass have sustained sub-bass
+    sub_bass = _bandpass_filter(snippet, sample_rate_hz, None, 90.0)
+    total_rms = float(np.sqrt(np.mean(snippet ** 2))) + 1e-9
+    subbass_ratio = float(np.sqrt(np.mean(sub_bass ** 2))) / total_rms
+    subbass_score = 1.0 if subbass_ratio <= active_config.solo_piano_subbass_ratio_max else float(
+        np.clip(1.0 - (subbass_ratio - active_config.solo_piano_subbass_ratio_max) * 2.5, 0.0, 1.0)
+    )
+
+    # Percussive transient periodicity via autocorrelation of percussive onset envelope
+    perc_env = librosa.onset.onset_strength(y=percussive, sr=sample_rate_hz)
+    periodicity = 0.0
+    if perc_env.size > 16 and float(np.std(perc_env)) > 1e-6:
+        centered = perc_env - float(np.mean(perc_env))
+        acf = np.correlate(centered, centered, mode="full")[len(centered) - 1 :]
+        if acf[0] > 0:
+            acf_norm = acf / acf[0]
+            upper = min(len(acf_norm), 80)
+            if upper > 10:
+                periodicity = float(np.max(acf_norm[10:upper]))
+    drum_score = 1.0 if periodicity <= active_config.solo_piano_drum_periodicity_max else float(
+        np.clip(1.0 - (periodicity - active_config.solo_piano_drum_periodicity_max) * 1.8, 0.0, 1.0)
+    )
+
+    confidence = float(np.clip(0.45 * hpss_score + 0.30 * subbass_score + 0.25 * drum_score, 0.0, 1.0))
+    if active_config.solo_piano_confidence_low <= confidence <= active_config.solo_piano_confidence_high:
+        logger.warning(
+            "Ambiguous solo_piano_confidence=%.2f (hpss=%.2f, subbass=%.2f, drum_per=%.2f). "
+            "Consider passing explicit --mode solo_piano or --mode full_mix.",
+            confidence,
+            hpss_ratio,
+            subbass_ratio,
+            periodicity,
+        )
+    return confidence >= 0.55, confidence, f"hpss={hpss_ratio:.2f},subbass={subbass_ratio:.2f},drum={periodicity:.2f}"
+
+
+def is_solo_piano_track(audio_path: Path, sample_rate_hz: int = 22050, config: ConverterConfig | None = None) -> bool:
+    """Auto-detect whether an audio track is solo piano using multi-feature scoring (FR-2.2)."""
     lower_name = audio_path.name.lower()
     if any(hint in lower_name for hint in ("[piano]", "solo piano", "piano cover", "piano version")):
         return True
-
     waveform, loaded_sr = load_audio_mono(audio_path, sample_rate_hz=sample_rate_hz)
-    if waveform.size == 0:
-        return False
-    # Analyze up to the first 45 seconds for fast HPSS harmonic-to-percussive ratio
-    max_samples = min(waveform.size, loaded_sr * 45)
-    harmonic, percussive = librosa.effects.hpss(waveform[:max_samples])
-    harm_rms = float(np.sqrt(np.mean(harmonic ** 2)))
-    perc_rms = float(np.sqrt(np.mean(percussive ** 2)))
-    return (harm_rms / (perc_rms + 1e-9)) >= 2.2
+    is_solo, _, _ = score_solo_piano_confidence(waveform, loaded_sr, filename=audio_path.name, config=config)
+    return is_solo
 
 
-def load_audio_mono(audio_path: Path, sample_rate_hz: int = 22050) -> tuple[np.ndarray, int]:
+def enforce_duration_guardrail(
+    waveform: np.ndarray,
+    sample_rate_hz: int,
+    config: ConverterConfig | None = None,
+) -> float:
+    """Return audio duration in seconds, raising ValueError if it exceeds max_audio_duration_sec."""
+    active_config = config or ConverterConfig()
+    duration_sec = float(waveform.size) / float(max(1, sample_rate_hz))
+    if not active_config.allow_long_audio and duration_sec > active_config.max_audio_duration_sec:
+        raise ValueError(
+            f"Audio duration ({duration_sec:.1f}s) exceeds max_audio_duration_sec "
+            f"({active_config.max_audio_duration_sec:.1f}s). Pass --force / allow_long_audio=True to override."
+        )
+    return duration_sec
+
+
+def load_audio_mono(audio_path: Path, sample_rate_hz: int = 22050, ffmpeg_timeout_sec: int = 120) -> tuple[np.ndarray, int]:
     """Load an audio file as a mono float32 waveform, using ffmpeg fallback if needed."""
     validated_path = validate_audio_path(audio_path)
     try:
@@ -98,6 +215,7 @@ def load_audio_mono(audio_path: Path, sample_rate_hz: int = 22050) -> tuple[np.n
                     str(temp_wav),
                 ],
                 check=True,
+                timeout=ffmpeg_timeout_sec,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
@@ -165,6 +283,8 @@ def _separate_with_demucs(
             model_name,
             "-d",
             device,
+            "--clip-mode",
+            "clamp",
             "-o",
             str(output_dir),
             str(audio_path),
@@ -246,11 +366,17 @@ def separate_stems(
                     )
 
     device = detect_compute_device()
-    demucs_stems = _separate_with_demucs(
-        validated_path,
-        cache_dir,
-        active_config.demucs_model_name,
-        device,
+    selected_backend = select_separator_backend(active_config, is_cuda=(device == "cuda"))
+    logger.info("SeparatorBackend selected: %s (device=%s, model=%s)", selected_backend, device, active_config.demucs_model_name)
+    demucs_stems = (
+        _separate_with_demucs(
+            validated_path,
+            cache_dir,
+            active_config.demucs_model_name,
+            device,
+        )
+        if selected_backend in ("demucs", "audio_separator")
+        else None
     )
     if demucs_stems:
         return StemBundle(

@@ -211,14 +211,30 @@ def quantize_transcription(
         _seconds_to_quarters(raw.start_seconds, transcription.beat_times_seconds, transcription.tempo_bpm)
         for raw in transcription.notes
     ]
-    aligned_onsets_q, per_note_shifts, avg_phase_shift = _compute_windowed_phase_shifts(
-        continuous_onsets_q,
-        [raw.velocity for raw in transcription.notes],
-        beats_per_measure=beats_per_measure,
-        window_bars=8,
-    )
+    velocities = [raw.velocity for raw in transcription.notes]
+    shift_ok, _ = should_apply_phase_shift(continuous_onsets_q, velocities, config=active_config)
+    if shift_ok:
+        aligned_onsets_q, per_note_shifts, avg_phase_shift = _compute_windowed_phase_shifts(
+            continuous_onsets_q,
+            velocities,
+            beats_per_measure=beats_per_measure,
+            window_bars=8,
+        )
+    else:
+        aligned_onsets_q = list(continuous_onsets_q)
+        per_note_shifts = [0.0] * len(continuous_onsets_q)
+        avg_phase_shift = 0.0
+
+    # Per-beat error-minimizing grid selection (8th vs 16th vs optional triplet)
+    beat_grid_map: dict[int, float] = {}
+    onsets_by_beat: dict[int, list[float]] = {}
+    for q in aligned_onsets_q:
+        onsets_by_beat.setdefault(int(math.floor(q)), []).append(q)
+    for b_idx, b_onsets in onsets_by_beat.items():
+        beat_grid_map[b_idx] = select_beat_grid(b_onsets, transcription.tempo_bpm, config=active_config)
+
     raw_onsets_q: list[float] = [
-        _snap_onset_with_magnetism(onset_q, grid_step)
+        _snap_onset_with_magnetism(onset_q, beat_grid_map.get(int(math.floor(onset_q)), grid_step))
         for onset_q in aligned_onsets_q
     ]
     sorted_unique_onsets = sorted(set(raw_onsets_q))
@@ -307,3 +323,65 @@ def quantize_transcription(
         leading_bars_trimmed=earliest_bar,
         phase_shift_quarters=avg_phase_shift,
     )
+
+
+def select_beat_grid(
+    onsets_in_beat_q: list[float],
+    tempo_bpm: float,
+    config: ConverterConfig | None = None,
+) -> float:
+    """Select 8th (0.5q), 16th (0.25q), or optional triplet (1/3 q) grid per beat (FR-5.3)."""
+    active_config = config or ConverterConfig()
+    if not onsets_in_beat_q:
+        return 0.5
+    beat_ms = 60_000.0 / max(30.0, float(tempo_bpm))
+
+    def _mean_residual_ms(step_q: float) -> float:
+        errs = [abs(q - round(q / step_q) * step_q) * beat_ms for q in onsets_in_beat_q]
+        return float(sum(errs) / len(errs))
+
+    err_8th = _mean_residual_ms(0.5)
+    err_16th = _mean_residual_ms(0.25)
+    best_step = 0.5
+    best_err = err_8th
+
+    if (err_8th - err_16th) >= active_config.sixteenth_error_gain_ms:
+        best_step = 0.25
+        best_err = err_16th
+
+    if active_config.enable_tuplets:
+        err_triplet = _mean_residual_ms(1.0 / 3.0)
+        if (best_err - err_triplet) >= active_config.sixteenth_error_gain_ms:
+            best_step = 1.0 / 3.0
+
+    return best_step
+
+
+def should_apply_phase_shift(
+    raw_onsets_q: list[float],
+    velocities: list[int],
+    config: ConverterConfig | None = None,
+) -> tuple[bool, float]:
+    """Check whether strong onsets agree on a directional phase shift within tolerance (FR-5.5)."""
+    active_config = config or ConverterConfig()
+    strong_offsets: list[float] = []
+    for onset, vel in zip(raw_onsets_q, velocities):
+        if vel >= active_config.phase_align_strong_velocity:
+            frac = onset - math.floor(onset)
+            signed = frac if frac <= 0.5 else frac - 1.0
+            if abs(signed) <= active_config.phase_align_max_shift_quarters + 1e-6:
+                strong_offsets.append(signed)
+
+    if len(strong_offsets) < 3:
+        return False, 0.0
+
+    pos_count = sum(1 for d in strong_offsets if d > 1e-4)
+    neg_count = sum(1 for d in strong_offsets if d < -1e-4)
+    dominant = max(pos_count, neg_count)
+    agreement = dominant / float(len(strong_offsets))
+    if agreement < active_config.phase_align_min_agreement:
+        return False, 0.0
+
+    median_shift = float(np.median(strong_offsets))
+    return True, -median_shift
+

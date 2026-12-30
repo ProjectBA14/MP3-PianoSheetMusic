@@ -14,6 +14,7 @@ from src.symbolic.cleaner import (
     enforce_eighth_note_grid_and_legato_fill,
     split_awkward_durations_with_ties,
     strip_leading_empty_measures,
+    strip_trailing_empty_measures,
 )
 from src.symbolic.expressive import (
     attach_arpeggio_marks,
@@ -131,20 +132,8 @@ def split_voices_two_pass(
             else:
                 lh_notes.append(item)
 
-    # 4. Re-route wide simultaneous RH clusters (> max_hand_span_semitones) by moving lowest note(s) to LH
-    rh_by_onset: dict[float, list[QuantizedNote]] = defaultdict(list)
-    for item in rh_notes:
-        rh_by_onset[round(item.onset_quarters, 6)].append(item)
-    rebalanced_rh: list[QuantizedNote] = []
-    for onset_q in sorted(rh_by_onset.keys()):
-        cluster = sorted(rh_by_onset[onset_q], key=lambda n: n.pitch_midi)
-        while len(cluster) > 1 and (cluster[-1].pitch_midi - cluster[0].pitch_midi) > active_config.max_hand_span_semitones:
-            lh_notes.append(cluster.pop(0))
-        rebalanced_rh.extend(cluster)
-
-    rebalanced_rh.sort(key=lambda n: (n.onset_quarters, n.pitch_midi))
-    lh_notes.sort(key=lambda n: (n.onset_quarters, n.pitch_midi))
-    return rebalanced_rh, lh_notes
+    # 4. Collision-aware re-routing of wide simultaneous RH clusters (> max_hand_span_semitones)
+    return reroute_wide_rh_clusters_collision_aware(rh_notes, lh_notes, config=active_config)
 
 
 def _populate_part_measures(
@@ -332,6 +321,7 @@ def build_grand_staff_score(
     score.insert(0.0, layout.StaffGroup([rh_part, lh_part], name="Piano", symbol="brace", barTogether=True))
 
     extra_trimmed_bars = strip_leading_empty_measures(score)
+    strip_trailing_empty_measures(score)
     enforce_eighth_note_grid_and_legato_fill(score)
     split_awkward_durations_with_ties(score)
     split_dense_treble_into_two_voices(rh_part)
@@ -359,3 +349,62 @@ def build_grand_staff_score(
         beat_times_seconds=beat_times_seconds,
     )
     return score
+
+
+def reroute_wide_rh_clusters_collision_aware(
+    rh_notes: list[QuantizedNote],
+    lh_notes: list[QuantizedNote],
+    config: ConverterConfig | None = None,
+) -> tuple[list[QuantizedNote], list[QuantizedNote]]:
+    """Re-route overflow RH notes (>12 semitone span) to LH only if span & fast-leap stay playable (FR-6.2)."""
+    from collections import defaultdict
+
+    active_config = config or ConverterConfig()
+    rh_by_onset: dict[float, list[QuantizedNote]] = defaultdict(list)
+    lh_by_onset: dict[float, list[QuantizedNote]] = defaultdict(list)
+    for n in rh_notes:
+        rh_by_onset[round(n.onset_quarters, 4)].append(n)
+    for n in lh_notes:
+        lh_by_onset[round(n.onset_quarters, 4)].append(n)
+
+    new_rh: list[QuantizedNote] = []
+    new_lh: list[QuantizedNote] = list(lh_notes)
+    sorted_onsets = sorted(rh_by_onset.keys())
+
+    prev_lh_center: float | None = None
+    prev_lh_onset = -10.0
+
+    for onset in sorted_onsets:
+        lh_here = lh_by_onset.get(onset, [])
+        if lh_here:
+            prev_lh_center = sum(n.pitch_midi for n in lh_here) / float(len(lh_here))
+            prev_lh_onset = onset
+
+        cluster = sorted(rh_by_onset[onset], key=lambda n: n.pitch_midi)
+        while len(cluster) >= 2 and (cluster[-1].pitch_midi - cluster[0].pitch_midi) > active_config.max_hand_span_semitones:
+            candidate = cluster[0]
+            lh_pitches = [n.pitch_midi for n in lh_here] + [candidate.pitch_midi]
+            lh_span_ok = (max(lh_pitches) - min(lh_pitches)) <= active_config.max_hand_span_semitones
+            gap_q = onset - prev_lh_onset
+            leap_ok = True
+            if prev_lh_center is not None and 0.0 <= gap_q <= active_config.fast_leap_window_quarters:
+                leap_ok = abs(candidate.pitch_midi - prev_lh_center) <= active_config.max_fast_leap_semitones
+
+            if lh_span_ok and leap_ok:
+                cluster.pop(0)
+                new_lh.append(candidate)
+                lh_here.append(candidate)
+                prev_lh_center = sum(n.pitch_midi for n in lh_here) / float(len(lh_here))
+                prev_lh_onset = onset
+            else:
+                # Keep outer melody + highest harmony; drop redundant inner doubling
+                if len(cluster) > 2:
+                    cluster.pop(1)
+                else:
+                    cluster.pop(0)
+        new_rh.extend(cluster)
+
+    return (
+        sorted(new_rh, key=lambda n: (n.onset_quarters, n.pitch_midi)),
+        sorted(new_lh, key=lambda n: (n.onset_quarters, n.pitch_midi)),
+    )

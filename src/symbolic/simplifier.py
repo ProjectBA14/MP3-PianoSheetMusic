@@ -90,11 +90,11 @@ def _quantize_measure_to_eighth_floor(measure: stream.Measure, is_left_hand: boo
 def ensure_human_playable(
     score: stream.Score,
     max_hand_span_semitones: int = 12,
-    max_rh_notes: int = 3,
-    max_lh_notes: int = 3,
+    max_rh_notes: int = 4,
+    max_lh_notes: int = 4,
     max_fast_leap_semitones: int = 15,
 ) -> stream.Score:
-    """Guarantee a score is playable by two normal human hands (<=1 octave span, <=3 notes/hand, no impossible leaps)."""
+    """Guarantee a score is playable by two normal human hands (<=1 octave span, <=4 notes/hand, no impossible leaps)."""
     playable = copy.deepcopy(score)
 
     for part_idx, part in enumerate(playable.parts):

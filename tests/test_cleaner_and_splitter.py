@@ -65,11 +65,22 @@ def test_consolidate_micro_rests_merges_sixteenth_rest() -> None:
 
 def test_apply_ottava_brackets_on_two_high_bars() -> None:
     cfg = ConverterConfig()
+    # Moderate high bars (A5/B5) stay cleanly on the treble staff without 8va
+    mid_high = stream.Part()
+    for bar_num in (1, 2):
+        m = stream.Measure(number=bar_num)
+        m.insert(0.0, note.Note(81, quarterLength=2.0))  # A5
+        m.insert(2.0, note.Note(83, quarterLength=2.0))  # B5
+        mid_high.append(m)
+    apply_ottava_brackets(mid_high, is_treble=True, config=cfg)
+    assert len(list(mid_high.getElementsByClass(spanner.Ottava))) == 0
+
+    # Sustained extreme high bars (>= 4 notes >= E6=88 per bar) trigger 8va
     part = stream.Part()
     for bar_num in (1, 2):
         m = stream.Measure(number=bar_num)
-        m.insert(0.0, note.Note(81, quarterLength=2.0))  # A5 (> G5=79)
-        m.insert(2.0, note.Note(83, quarterLength=2.0))  # B5
+        for beat in (0.0, 1.0, 2.0, 3.0):
+            m.insert(beat, note.Note(88, quarterLength=1.0))  # E6
         part.append(m)
 
     apply_ottava_brackets(part, is_treble=True, config=cfg)

@@ -324,6 +324,35 @@ def strip_leading_empty_measures(score: stream.Score) -> int:
     return leading_empty
 
 
+def strip_trailing_empty_measures(score: stream.Score) -> int:
+    """Remove trailing all-rest measures across all parts so the score ends on real music."""
+    parts = list(score.parts)
+    if not parts:
+        return 0
+    part_measures = [list(p.getElementsByClass(stream.Measure)) for p in parts]
+    min_len = min(len(ms) for ms in part_measures)
+    if min_len <= 1:
+        return 0
+
+    trailing_empty = 0
+    for idx in range(min_len - 1, -1, -1):
+        has_note = any(
+            any(not isinstance(elem, harmony.ChordSymbol) for elem in ms[idx].notes)
+            for ms in part_measures
+        )
+        if has_note:
+            break
+        trailing_empty += 1
+
+    if trailing_empty == 0 or trailing_empty >= min_len:
+        return 0
+
+    for part, ms in zip(parts, part_measures):
+        for old_m in ms[len(ms) - trailing_empty :]:
+            part.remove(old_m)
+    return trailing_empty
+
+
 def enforce_eighth_note_grid_and_legato_fill(score: stream.Score) -> None:
     """Clean note offsets/durations per measure without stacking beats, capping <=4 RH / <=3 LH."""
     for part_idx, part in enumerate(score.parts):
@@ -517,7 +546,9 @@ def apply_ottava_brackets(
         nonlocal run_notes, run_bar_count
         if run_bar_count >= min_bars and len(run_notes) >= 2:
             ottava_type = "8va" if is_treble else "8vb"
-            part.insert(0, spanner.Ottava(run_notes, type=ottava_type))
+            # transposing=False keeps MusicXML <pitch> at sounding pitch so Verovio
+            # shifts visual noteheads INTO the staff rather than double-shifting them off.
+            part.insert(0, spanner.Ottava(run_notes, type=ottava_type, transposing=False))
         run_notes = []
         run_bar_count = 0
 
@@ -529,11 +560,14 @@ def apply_ottava_brackets(
 
         mean_pitch = sum(pitches) / float(len(pitches))
         if is_treble:
-            high_ratio = sum(1 for p in pitches if p >= active_config.ottava_treble_threshold_midi) / float(len(pitches))
-            qualifies = mean_pitch >= 76.0 or high_ratio >= 0.50 or max(pitches) >= 88
+            high_count = sum(1 for p in pitches if p >= active_config.ottava_treble_threshold_midi)
+            qualifies = (
+                mean_pitch >= active_config.ottava_treble_mean_threshold_midi
+                or high_count >= active_config.ottava_treble_min_high_notes
+            )
         else:
             low_ratio = sum(1 for p in pitches if p <= active_config.ottava_bass_threshold_midi) / float(len(pitches))
-            qualifies = mean_pitch <= 41.0 or low_ratio >= 0.50
+            qualifies = mean_pitch <= float(active_config.ottava_bass_threshold_midi) or low_ratio >= 0.50
 
         if qualifies:
             run_bar_count += 1
@@ -542,3 +576,156 @@ def apply_ottava_brackets(
             _flush_run()
 
     _flush_run()
+
+
+def split_measure_note_for_meter(
+    onset_q: float,
+    duration_q: float,
+    time_signature: tuple[int, int] = (4, 4),
+) -> list[tuple[float, float]]:
+    """Split an intra-bar note duration at meter-appropriate boundaries (FR-5.4)."""
+    num, den = time_signature
+    bar_q = float(num) * (4.0 / float(den))
+    start = max(0.0, onset_q)
+    end = min(bar_q, start + duration_q)
+    if end <= start + 1e-6:
+        return []
+
+    dur = end - start
+    if (num, den) == (4, 4):
+        if abs(dur - 4.0) < 1e-4 and abs(start) < 1e-4:
+            return [(start, dur)]
+        if abs(dur - 2.0) < 1e-4 and (abs(start) < 1e-4 or abs(start - 2.0) < 1e-4):
+            return [(start, dur)]
+        if start < 2.0 - 1e-4 and end > 2.0 + 1e-4:
+            return [(start, 2.0 - start), (2.0, end - 2.0)]
+        return [(start, dur)]
+
+    if (num, den) == (3, 4):
+        return [(start, dur)]
+
+    if (num, den) == (6, 8):
+        if abs(dur - 3.0) < 1e-4 and abs(start) < 1e-4:
+            return [(start, dur)]
+        if start < 1.5 - 1e-4 and end > 1.5 + 1e-4:
+            return [(start, 1.5 - start), (1.5, end - 1.5)]
+        return [(start, dur)]
+
+    return [(start, dur)]
+
+
+def split_note_across_barlines(
+    midi_pitch: int,
+    global_onset_q: float,
+    duration_q: float,
+    velocity: int,
+    time_signature: tuple[int, int] = (4, 4),
+    source_stem: str = "piano",
+) -> list[tuple[int, "NoteEventIR"]]:
+    """Split a note spanning barlines into tied (measure_index, NoteEventIR) segments (FR-5.4)."""
+    from src.symbolic.ir import NoteEventIR
+
+    num, den = time_signature
+    bar_q = float(num) * (4.0 / float(den))
+    if duration_q <= 1e-6:
+        return []
+
+    raw_segments: list[tuple[int, float, float]] = []
+    remaining = float(duration_q)
+    cursor_q = float(global_onset_q)
+
+    while remaining > 1e-6:
+        m_idx = int(cursor_q // bar_q)
+        local_onset = cursor_q - (m_idx * bar_q)
+        take = min(remaining, bar_q - local_onset)
+        for seg_onset, seg_dur in split_measure_note_for_meter(local_onset, take, time_signature):
+            raw_segments.append((m_idx, round(seg_onset, 6), round(seg_dur, 6)))
+        cursor_q += take
+        remaining -= take
+
+    out: list[tuple[int, NoteEventIR]] = []
+    total = len(raw_segments)
+    for idx, (m_idx, local_onset, seg_dur) in enumerate(raw_segments):
+        if total == 1:
+            t_type = "none"
+        elif idx == 0:
+            t_type = "start"
+        elif idx == total - 1:
+            t_type = "stop"
+        else:
+            t_type = "continue"
+        out.append(
+            (
+                m_idx,
+                NoteEventIR(
+                    midi_pitch=midi_pitch,
+                    onset_q=local_onset,
+                    duration_q=seg_dur,
+                    velocity=velocity,
+                    tie_type=t_type,  # type: ignore[arg-type]
+                    source_stem=source_stem,
+                ),
+            )
+        )
+    return out
+
+
+def compute_ottava_spans_ir(
+    ir: "PianoScoreIR",
+    config: ConverterConfig | None = None,
+) -> list["OttavaSpanIR"]:
+    """Compute measure-boundary-snapped OttavaSpanIR runs (FR-8.3)."""
+    from src.symbolic.ir import OttavaSpanIR
+
+    active_config = config or ConverterConfig()
+    spans: list[OttavaSpanIR] = []
+    min_bars = active_config.ottava_min_consecutive_bars
+
+    for hand in ("rh", "lh"):
+        is_treble = hand == "rh"
+        run_start: int | None = None
+        run_end: int | None = None
+        run_len = 0
+
+        def _flush() -> None:
+            nonlocal run_start, run_end, run_len
+            if run_start is not None and run_end is not None and run_len >= min_bars:
+                spans.append(
+                    OttavaSpanIR(
+                        hand=hand,  # type: ignore[arg-type]
+                        ottava_type="8va" if is_treble else "8vb",
+                        start_measure_index=run_start,
+                        end_measure_index=run_end,
+                    )
+                )
+            run_start = None
+            run_end = None
+            run_len = 0
+
+        for m_ir in ir.measures:
+            voices = m_ir.rh_voices if is_treble else m_ir.lh_voices
+            pitches = [n.midi_pitch for v in voices for n in v]
+            if not pitches:
+                _flush()
+                continue
+            mean_pitch = sum(pitches) / float(len(pitches))
+            if is_treble:
+                high_count = sum(1 for p in pitches if p >= active_config.ottava_treble_threshold_midi)
+                qualifies = (
+                    mean_pitch >= active_config.ottava_treble_mean_threshold_midi
+                    or high_count >= active_config.ottava_treble_min_high_notes
+                )
+            else:
+                low_ratio = sum(1 for p in pitches if p <= active_config.ottava_bass_threshold_midi) / float(len(pitches))
+                qualifies = mean_pitch <= float(active_config.ottava_bass_threshold_midi) or low_ratio >= 0.50
+
+            if qualifies:
+                if run_start is None:
+                    run_start = m_ir.index
+                run_end = m_ir.index
+                run_len += 1
+            else:
+                _flush()
+        _flush()
+
+    return spans

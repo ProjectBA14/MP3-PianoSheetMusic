@@ -1,7 +1,8 @@
-"""YouTube single-track audio fetcher using yt-dlp (ignores radio/playlist parameters)."""
+"""YouTube single-track audio fetcher using yt-dlp (ID-only cache, ignores playlists)."""
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Callable
 from pathlib import Path
@@ -16,6 +17,12 @@ YOUTUBE_HOSTS: frozenset[str] = frozenset(
         "youtu.be",
         "www.youtu.be",
     }
+)
+
+WINDOWS_RESERVED_NAMES: frozenset[str] = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{i}" for i in range(1, 10)}
+    | {f"LPT{i}" for i in range(1, 10)}
 )
 
 
@@ -49,51 +56,79 @@ def extract_youtube_video_id(url: str) -> str:
     return video_id
 
 
-def _sanitize_title_for_filename(title: str) -> str:
-    cleaned = title.replace("／", "-").replace("/", "-").replace("_", " ")
-    cleaned = "".join(ch for ch in cleaned if 32 <= ord(ch) < 127)
-    cleaned = re.sub(r'[<>:"\\|?*]', "", cleaned)
-    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .-_")
-    if len(cleaned) > 60:
-        cleaned = cleaned[:60].rsplit(" ", 1)[0].strip(" .-_") or cleaned[:60]
-    return cleaned or "youtube_audio"
+def sanitize_output_stem(raw_name: str, max_length: int = 64) -> str:
+    """Sanitize an output filename stem to strict Windows-safe ASCII [A-Za-z0-9_-]."""
+    cleaned = raw_name.replace("／", "-").replace("/", "-").replace(" ", "_")
+    cleaned = re.sub(r"[^A-Za-z0-9_-]", "", cleaned)
+    cleaned = re.sub(r"[_-]{2,}", "_", cleaned).strip("_-")
+    if not cleaned:
+        cleaned = "untitled"
+    if len(cleaned) > max_length:
+        cleaned = cleaned[:max_length].rstrip("_-") or "untitled"
+    if cleaned.upper() in WINDOWS_RESERVED_NAMES:
+        cleaned = f"{cleaned}_track"
+    return cleaned
+
+
+def load_youtube_metadata(video_id: str, cache_dir: Path = Path("cache/youtube")) -> dict[str, object] | None:
+    """Load metadata sidecar JSON for a cached YouTube video ID, if present."""
+    meta_path = Path(cache_dir) / f"{video_id}.meta.json"
+    if meta_path.is_file():
+        return json.loads(meta_path.read_text(encoding="utf-8"))
+    return None
 
 
 def download_youtube_audio(
     url: str,
     cache_dir: Path = Path("cache/youtube"),
     progress_callback: Callable[[str], None] | None = None,
+    timeout_sec: int = 180,
 ) -> Path:
-    """Download a single YouTube video's audio as .mp3 into cache_dir, ignoring playlists/radio."""
+    """Download a single YouTube video's audio as cache_dir/<video_id>.mp3 with sidecar metadata."""
     video_id = extract_youtube_video_id(url)
     canonical_url = f"https://www.youtube.com/watch?v={video_id}"
     out_dir = Path(cache_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # Reuse previously downloaded MP3 for this exact video ID
-    existing = list(out_dir.glob(f"*__{video_id}.mp3"))
-    if existing and existing[0].stat().st_size > 10_000:
+    target_mp3 = out_dir / f"{video_id}.mp3"
+    meta_path = out_dir / f"{video_id}.meta.json"
+
+    # Prefer strict ID-only cache path (FR-1.4)
+    if target_mp3.is_file() and target_mp3.stat().st_size > 10_000:
         if progress_callback:
-            progress_callback(f"[YouTube] Using cached audio: {existing[0].name}")
-        return existing[0]
+            progress_callback(f"[YouTube] Using cached audio: {target_mp3.name}")
+        return target_mp3
+
+    # Also recognize legacy *__<video_id>.mp3 cache files if present
+    legacy = list(out_dir.glob(f"*__{video_id}.mp3"))
+    if legacy and legacy[0].stat().st_size > 10_000:
+        if progress_callback:
+            progress_callback(f"[YouTube] Using cached legacy audio: {legacy[0].name}")
+        return legacy[0]
 
     try:
         import yt_dlp
     except ImportError as exc:
-        raise RuntimeError("yt-dlp is not installed. Run: pip install yt-dlp") from exc
+        raise RuntimeError("yt-dlp is not installed. Run: pip install -U --pre \"yt-dlp[default]\"") from exc
 
     if progress_callback:
         progress_callback(f"[YouTube] Fetching audio metadata for {video_id} ...")
 
-    meta_opts = {"quiet": True, "no_warnings": True, "noplaylist": True}
+    meta_opts = {"quiet": True, "no_warnings": True, "noplaylist": True, "socket_timeout": min(30, timeout_sec)}
     with yt_dlp.YoutubeDL(meta_opts) as ydl:
         info = ydl.extract_info(canonical_url, download=False)
-    safe_title = _sanitize_title_for_filename(str(info.get("title") or video_id))
-    target_stem = f"{safe_title}__{video_id}"
-    target_mp3 = out_dir / f"{target_stem}.mp3"
+    title = str(info.get("title") or video_id)
+    meta_payload = {
+        "video_id": video_id,
+        "title": title,
+        "safe_stem": sanitize_output_stem(title),
+        "uploader": str(info.get("uploader") or ""),
+        "duration": float(info.get("duration") or 0.0),
+        "url": canonical_url,
+    }
 
     if progress_callback:
-        progress_callback(f"[YouTube] Downloading '{safe_title}' (single video, playlist ignored)...")
+        progress_callback(f"[YouTube] Downloading '{title}' (single video, playlist ignored)...")
 
     client_attempts: list[dict[str, object]] = [
         {"youtube": {"player_client": ["android"]}},
@@ -108,7 +143,8 @@ def download_youtube_audio(
             "noplaylist": True,
             "quiet": True,
             "no_warnings": True,
-            "outtmpl": str(out_dir / f"{target_stem}.%(ext)s"),
+            "socket_timeout": min(30, timeout_sec),
+            "outtmpl": str(out_dir / f"{video_id}.%(ext)s"),
             "extractor_args": extractor_args,
             "postprocessors": [
                 {
@@ -138,6 +174,7 @@ def download_youtube_audio(
             )
         raise RuntimeError(f"YouTube audio download failed for {canonical_url}: {last_error}")
 
+    meta_path.write_text(json.dumps(meta_payload, indent=2), encoding="utf-8")
     if progress_callback:
         progress_callback(f"[YouTube] Saved MP3: {target_mp3.name}")
     return target_mp3

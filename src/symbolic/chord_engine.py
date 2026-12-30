@@ -84,6 +84,36 @@ def _extract_filtered_notes_in_range(
     return extracted
 
 
+def normalize_enharmonic_key_sharps(sharps: int) -> int:
+    """Normalize key signature fifths to the enharmonic spelling with fewest accidentals.
+
+    C# major (7#) -> Db major (5b)
+    Cb major (7b) -> B major (5#)
+    F# major (6#) -> Gb major (6b)  [consistent canonical choice for 6-accidental twin]
+    """
+    if sharps >= 7:
+        return sharps - 12
+    if sharps <= -7:
+        return sharps + 12
+    if sharps == 6:
+        return -6
+    return sharps
+
+
+def normalize_enharmonic_key(k: key.Key) -> key.Key:
+    """Return an enharmonically equivalent key.Key using fewest accidentals."""
+    norm_sharps = normalize_enharmonic_key_sharps(k.sharps)
+    if norm_sharps == k.sharps:
+        return k
+    ks = key.KeySignature(norm_sharps)
+    return ks.asKey(mode=k.mode)
+
+
+def are_enharmonic_key_signatures(sharps_a: int, sharps_b: int) -> bool:
+    """Return True when two key signatures are identical or enharmonic twins (e.g. C# <-> Db)."""
+    return (sharps_a - sharps_b) % 12 == 0
+
+
 def detect_local_keys(
     score: stream.Score,
     window_bars: int = 8,
@@ -113,7 +143,7 @@ def detect_local_keys(
                         window_stream.append(chord.Chord(elem.pitches, quarterLength=elem.duration.quarterLength))
         if len(window_stream.notes) >= 3:
             try:
-                detected = window_stream.analyze("key")
+                detected = normalize_enharmonic_key(window_stream.analyze("key"))
                 local_keys.append(detected)
                 continue
             except Exception:
@@ -265,6 +295,7 @@ def detect_and_attach_chords(
     tempo_bpm: float = 120.0,
     audio_chroma: np.ndarray | None = None,
     chroma_frame_times_seconds: np.ndarray | None = None,
+    is_full_mix: bool = False,
 ) -> list[DetectedChordEvent]:
     """Detect chord symbols (with pedal-point and slash-chord support) and attach above treble staff."""
     active_config = config or ConverterConfig()
@@ -280,12 +311,12 @@ def detect_and_attach_chords(
     local_keys = detect_local_keys(score, window_bars=active_config.local_key_window_bars)
     existing_ks = list(list(parts[0].getElementsByClass(stream.Measure))[0].getElementsByClass(key.KeySignature))
     if existing_ks:
-        global_key = existing_ks[0].asKey()
+        global_key = normalize_enharmonic_key(existing_ks[0].asKey())
     else:
         try:
-            global_key = score.analyze("key")
+            global_key = normalize_enharmonic_key(score.analyze("key"))
         except Exception:
-            global_key = local_keys[0] if local_keys else key.Key("C")
+            global_key = normalize_enharmonic_key(local_keys[0]) if local_keys else key.Key("C")
 
     for part in parts:
         first_m = list(part.getElementsByClass(stream.Measure))[0]
@@ -293,29 +324,37 @@ def detect_and_attach_chords(
             first_m.remove(ks_item)
         first_m.insert(0.0, key.KeySignature(global_key.sharps))
 
-    # Emit mid-song KeySignature changes on both staves when a new key holds for >= 4 consecutive bars
-    min_modulation_bars = 4
+    # Emit mid-song KeySignature changes on both staves when allowed & held for >= key_change_min_bars
+    allow_key_changes = (not is_full_mix) or active_config.allow_mid_song_key_changes_fullmix
+    min_modulation_bars = active_config.key_change_min_bars
     active_sharps = global_key.sharps
-    section_keys: list[key.Key] = list(local_keys) if local_keys else [global_key]
-    idx = 0
-    while idx < len(local_keys):
-        cand_sharps = local_keys[idx].sharps
-        if cand_sharps != active_sharps:
-            run_end = idx + 1
-            while run_end < len(local_keys) and local_keys[run_end].sharps == cand_sharps:
-                run_end += 1
-            if (run_end - idx) >= min_modulation_bars and idx > 0:
-                for part in parts:
-                    part_ms = list(part.getElementsByClass(stream.Measure))
-                    if idx < len(part_ms):
-                        target_m = part_ms[idx]
-                        for old_ks in list(target_m.getElementsByClass(key.KeySignature)):
-                            target_m.remove(old_ks)
-                        target_m.insert(0.0, key.KeySignature(cand_sharps))
-                active_sharps = cand_sharps
-                idx = run_end
-                continue
-        idx += 1
+    section_keys: list[key.Key] = list(local_keys) if (allow_key_changes and local_keys) else [global_key] * len(rh_measures)
+    if allow_key_changes:
+        idx = 0
+        while idx < len(local_keys):
+            cand_sharps = normalize_enharmonic_key_sharps(local_keys[idx].sharps)
+            if not are_enharmonic_key_signatures(cand_sharps, active_sharps):
+                run_end = idx + 1
+                while run_end < len(local_keys) and are_enharmonic_key_signatures(local_keys[run_end].sharps, cand_sharps):
+                    run_end += 1
+                if (run_end - idx) >= min_modulation_bars and idx > 0:
+                    for part in parts:
+                        part_ms = list(part.getElementsByClass(stream.Measure))
+                        if idx < len(part_ms):
+                            target_m = part_ms[idx]
+                            for old_ks in list(target_m.getElementsByClass(key.KeySignature)):
+                                target_m.remove(old_ks)
+                            target_m.insert(0.0, key.KeySignature(cand_sharps))
+                    active_sharps = cand_sharps
+                    idx = run_end
+                    continue
+            idx += 1
+    else:
+        # Remove any stale mid-song KeySignature markings so full-mix holds one stable key
+        for part in parts:
+            for extra_m in list(part.getElementsByClass(stream.Measure))[1:]:
+                for old_ks in list(extra_m.getElementsByClass(key.KeySignature)):
+                    extra_m.remove(old_ks)
 
     respell_score_to_key_polarity(score, section_keys)
 
@@ -446,3 +485,71 @@ def detect_and_attach_chords(
             prev_root_pc = root_pc
 
     return detected_events
+
+
+_QUALITY_INTERVALS: dict[str, tuple[int, ...]] = {
+    "": (0, 4, 7),
+    "m": (0, 3, 7),
+    "7": (0, 4, 7, 10),
+    "maj7": (0, 4, 7, 11),
+    "m7": (0, 3, 7, 10),
+    "dim": (0, 3, 6),
+    "aug": (0, 4, 8),
+    "sus4": (0, 5, 7),
+    "sus2": (0, 2, 7),
+}
+
+
+def generate_voice_led_harmony_notes(
+    chord_events: list[DetectedChordEvent],
+    beats_per_bar: float = 4.0,
+    tempo_bpm: float = 120.0,
+    min_midi_pitch: int = 48,  # C3
+    max_midi_pitch: int = 67,  # G4
+    velocity: int = 68,
+) -> list[tuple[int, float, float, int]]:
+    """Generate minimal-movement voice-led harmony notes (midi, start_sec, end_sec, vel) in C3-G4 (FR-3.3)."""
+    if not chord_events:
+        return []
+
+    sec_per_q = 60.0 / max(30.0, float(tempo_bpm))
+    out: list[tuple[int, float, float, int]] = []
+    prev_voicing: list[int] | None = None
+
+    for idx, ev in enumerate(chord_events):
+        intervals = _QUALITY_INTERVALS.get(ev.quality, (0, 4, 7))[:3]
+        pcs = [(ev.root_pc + iv) % 12 for iv in intervals]
+
+        if prev_voicing is None:
+            voicing: list[int] = []
+            for pc in pcs:
+                candidates = [m for m in range(min_midi_pitch, max_midi_pitch + 1) if m % 12 == pc]
+                if candidates:
+                    voicing.append(min(candidates, key=lambda m: abs(m - 56)))
+            voicing = sorted(set(voicing))
+        else:
+            # Minimal-movement voice leading: place each pitch class closest to the previous voicing's mean
+            target_center = sum(prev_voicing) / float(len(prev_voicing))
+            chosen: list[int] = []
+            for pc in pcs:
+                candidates = [m for m in range(min_midi_pitch, max_midi_pitch + 1) if m % 12 == pc]
+                if candidates:
+                    chosen.append(min(candidates, key=lambda m: abs(m - target_center)))
+            voicing = sorted(set(chosen))
+
+        start_q = ((ev.measure_number - 1) * beats_per_bar) + ev.offset_quarters
+        if idx + 1 < len(chord_events):
+            nxt = chord_events[idx + 1]
+            end_q = ((nxt.measure_number - 1) * beats_per_bar) + nxt.offset_quarters
+        else:
+            end_q = start_q + beats_per_bar
+        if end_q <= start_q:
+            end_q = start_q + 1.0
+
+        start_sec = start_q * sec_per_q
+        end_sec = end_q * sec_per_q
+        for m_pitch in voicing:
+            out.append((m_pitch, start_sec, end_sec, velocity))
+        prev_voicing = voicing or prev_voicing
+
+    return out

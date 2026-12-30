@@ -1,7 +1,8 @@
 # MP3-to-Piano Sheet Music Converter
 
 [![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-blue.svg)](https://www.python.org/downloads/)
-[![Tests](https://img.shields.io/badge/pytest-24%20passed-brightgreen.svg)](#running-tests)
+[![Release](https://img.shields.io/badge/release-v2.0-blue.svg)](CHANGELOG.md)
+[![Tests](https://img.shields.io/badge/pytest-67%20passed-brightgreen.svg)](#running-tests)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20CPU%20Ready-lightgrey.svg)](#installation)
 
 An end-to-end Python pipeline and desktop GUI that converts **`.mp3` / `.wav` files** and **YouTube URLs** into publication-grade **Grand Staff piano sheet music** (`.pdf` and `.mxl`) with ASCII-safe keyboard chord symbols above the treble staff, plus a faithful playable `.mid` file.
@@ -253,11 +254,17 @@ Covers de-cluttering, rolled-chord detection, windowed phase alignment, beat-1 c
 
 ---
 
-## Current Status & Roadmap
+## Current Status & v2.0 Highlights
 
-- **Solo Piano (`--mode solo_piano` / auto-detected):** Mature and tested on complex real-world arrangements (*Grand Escape*, *Hikaru Nara*, *To the New World Beneath the Firmament Theme*).
-- **Full-Band Mixes (`--mode full_mix`):** Stem separation (`htdemucs_6s`) and mid-song key changes are wired in, with ongoing improvements planned:
-  - Drum-stem-anchored beat tracking for tighter tempo grids on rock/pop mixes
-  - Improved `pyin` onset splitting for isolated `vocals` and `bass` stems
-  - Incorporating `guitar` and `other` stems via beat-synced CQT chroma for fuller accompaniment harmony
-  - Optional `--export-stems` flag to export per-instrument MIDIs alongside the piano arrangement
+- **Tier-1 Solo Piano (`--mode solo_piano` / auto-detected):** Production-grade on real arrangements (*Emberfire*: `1,065` vs `1,053` reference notes, exact `112 BPM`, `72` exact bars, trailing rests trimmed, redundant `♮` signs cut `274 -> 15` (`-94.5%`), `65` clean `<pedal line="yes"/>` brackets, `--no-chords` toggle, full untruncated `display_title`, fewest-accidental enharmonic key spelling such as `Db major` 5b).
+- **Tier-2 Full-Mix (`--mode full_mix`):** Powered by `sweetcocoa/pop2piano` (`Pop2PianoForConditionalGeneration`) with **no `essentia` or `resampy`** on Windows Python 3.12 CPU (`beat_tracker.py` injects beats directly, selectable `--composer` styles `composer1`–`composer21`, `WARNING`-logged `demucs` fallback). On *Cinderella*: runtime `427s -> 49s` (~8.7x faster), `323 -> 723` notes (up to `1,000` depending on composer/fallback), `117.2s` coverage, `10 -> 0–1` minor-2nd clashes.
+- **Architecture & Exports:** Canonical `PianoScoreIR` (`src/symbolic/ir.py`), `music21` isolated to `src/engraving/m21_adapter.py` and `exporter.py`, sounding-pitch 2-track `_grand_staff.mid`, `--diagnostics` HTML/PNG piano-roll audit, `--export-stems` with tolerant `note_stems` cache persistence.
+- **Hygiene & Tests:** Centralized `ConverterConfig`, versioned composite cache keys, ID-only YouTube cache, subprocess timeouts, cooperative GUI `cancel_event`, and **`67` passing pytest tests**.
+
+### Known Limitations
+- `beat_this` checkpoint download may fail offline or on restricted networks, falling back cleanly (with a `WARNING`) to `librosa`'s time-varying beat tracker.
+- `basic-pitch[onnx]` cannot install on Python 3.12 + NumPy 2.3.1 (so the `demucs` fallback logs a `WARNING` and uses ByteDance `PianoTranscription` for polyphonic `other.wav`).
+- `Pop2Piano` runs on CPU in ~50s per 2-minute track; first run downloads Hugging Face weights into `~/.cache/huggingface/`.
+- On full-mix `demucs` fallback, occasional pitch drift remains in `bass`/`vocals` `pyin` contours.
+
+See [CHANGELOG.md](CHANGELOG.md) for the complete v2.0 release notes.

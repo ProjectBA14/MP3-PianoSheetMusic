@@ -23,17 +23,22 @@ class ExportResult:
 
     mxl_path: Path | None = None
     mid_path: Path | None = None
+    grand_staff_mid_path: Path | None = None
     svg_paths: list[Path] = field(default_factory=list)
     pdf_path: Path | None = None
     pdf_backend: str = "none"
 
 
-def sanitize_output_filename(raw_stem: str) -> str:
-    """Sanitize output filename stem to pure ASCII without Unicode slashes or extra spaces."""
+def sanitize_output_filename(raw_stem: str, max_length: int = 64) -> str:
+    """Sanitize output filename stem to Windows-safe ASCII capped at max_length chars."""
     text = raw_stem.replace("／", "-").replace("/", "-").replace("–", "-").replace("—", "-")
     text = "".join(ch for ch in text if 32 <= ord(ch) < 127)
     text = re.sub(r'[<>:"\\|?*]', "", text)
     text = re.sub(r"\s+", " ", text).strip(" .-_")
+    if not text:
+        return "piano_score"
+    if max_length > 0 and len(text) > max_length:
+        text = text[:max_length].rstrip(" .-_")
     return text or "piano_score"
 
 
@@ -68,8 +73,12 @@ def verify_pdf_not_blank(pdf_path: Path, min_non_white_percent: float = 3.0) -> 
         return non_white_pct
     finally:
         doc.close()
-def sanitize_score_title(raw_title: str | None, fallback: str = "Piano Transcription") -> str:
-    """Sanitize score title to clean human-readable ASCII (no underscores/tags, <= 55 chars)."""
+def sanitize_score_title(
+    raw_title: str | None,
+    fallback: str = "Piano Transcription",
+    max_length: int | None = None,
+) -> str:
+    """Sanitize human-readable display_title (full title preserved when max_length is None)."""
     text = (raw_title or "").strip()
     if not text or text.lower() == "1 fragment":
         text = fallback
@@ -81,14 +90,98 @@ def sanitize_score_title(raw_title: str | None, fallback: str = "Piano Transcrip
     text = re.sub(r"\s+", " ", text).strip(" -_")
     if not text:
         return "Piano Transcription"
-    if len(text) <= 55:
+    if max_length is None or len(text) <= max_length:
         return text
-    truncated = text[:55].rsplit(" ", 1)[0].strip(" -_")
-    return truncated or text[:55]
+    truncated = text[:max_length].rsplit(" ", 1)[0].strip(" -_")
+    return truncated or text[:max_length]
+
+
+_SHARP_ORDER: tuple[str, ...] = ("F", "C", "G", "D", "A", "E", "B")
+_FLAT_ORDER: tuple[str, ...] = ("B", "E", "A", "D", "G", "C", "F")
+
+
+def _key_signature_alter_map(fifths: int) -> dict[str, int]:
+    """Return diatonic alteration (-1, 0, +1) per letter name for a MusicXML <fifths> value."""
+    alters = {step: 0 for step in _SHARP_ORDER}
+    if fifths > 0:
+        for step in _SHARP_ORDER[: min(7, fifths)]:
+            alters[step] = 1
+    elif fifths < 0:
+        for step in _FLAT_ORDER[: min(7, -fifths)]:
+            alters[step] = -1
+    return alters
+
+
+def strip_redundant_naturals_musicxml(xml_str: str) -> str:
+    """Remove explicit <accidental>natural</accidental> tags that are already diatonic to the key.
+
+    A natural sign is kept ONLY when it cancels a sharp/flat that is either in the active key
+    signature or appeared earlier in the same measure on the same (step, octave).
+    """
+    import xml.etree.ElementTree as ET
+
+    root = ET.fromstring(xml_str)
+    for part in root.iter():
+        if part.tag.split("}")[-1] != "part":
+            continue
+        active_fifths = 0
+        key_alters = _key_signature_alter_map(active_fifths)
+        for measure in part:
+            if measure.tag.split("}")[-1] != "measure":
+                continue
+            # Track accidental overrides seen earlier in this measure by (step, octave)
+            measure_alters: dict[tuple[str, str], int] = {}
+            for elem in list(measure.iter()):
+                tag = elem.tag.split("}")[-1]
+                if tag == "fifths" and elem.text is not None:
+                    try:
+                        active_fifths = int(elem.text.strip())
+                        key_alters = _key_signature_alter_map(active_fifths)
+                    except ValueError:
+                        pass
+                elif tag == "note":
+                    pitch_el = next((c for c in elem if c.tag.split("}")[-1] == "pitch"), None)
+                    acc_el = next((c for c in elem if c.tag.split("}")[-1] == "accidental"), None)
+                    if pitch_el is None:
+                        continue
+                    step_el = next((c for c in pitch_el if c.tag.split("}")[-1] == "step"), None)
+                    oct_el = next((c for c in pitch_el if c.tag.split("}")[-1] == "octave"), None)
+                    alt_el = next((c for c in pitch_el if c.tag.split("}")[-1] == "alter"), None)
+                    if step_el is None or oct_el is None or not step_el.text or not oct_el.text:
+                        continue
+                    step = step_el.text.strip()
+                    octave = oct_el.text.strip()
+                    alter_val = int(round(float(alt_el.text.strip()))) if (alt_el is not None and alt_el.text) else 0
+                    key_alter = key_alters.get(step, 0)
+                    prev_alter = measure_alters.get((step, octave), key_alter)
+
+                    if acc_el is not None and (acc_el.text or "").strip().lower() == "natural":
+                        if alter_val == 0 and key_alter == 0 and prev_alter == 0:
+                            elem.remove(acc_el)
+                    measure_alters[(step, octave)] = alter_val
+
+    return ET.tostring(root, encoding="unicode")
+
+
+def convert_pedal_text_to_brackets_musicxml(xml_str: str) -> str:
+    """Convert floating Ped. / * <words> directions into clean <pedal line="yes"/> brackets."""
+    cleaned = re.sub(
+        r"<direction[^>]*>\s*<direction-type>\s*<words[^>]*>\s*Ped\.\s*</words>\s*</direction-type>(.*?)</direction>",
+        r'<direction placement="below"><direction-type><pedal line="yes" type="start" /></direction-type>\1</direction>',
+        xml_str,
+        flags=re.DOTALL,
+    )
+    cleaned = re.sub(
+        r"<direction[^>]*>\s*<direction-type>\s*<words[^>]*>\s*\*\s*</words>\s*</direction-type>(.*?)</direction>",
+        r'<direction placement="below"><direction-type><pedal line="yes" type="stop" /></direction-type>\1</direction>',
+        cleaned,
+        flags=re.DOTALL,
+    )
+    return cleaned
 
 
 def _sanitize_musicxml_text(xml_str: str) -> str:
-    """Replace Unicode music symbols with ASCII, fix tempo marks, and remove duplicate RH/LH labels."""
+    """Replace Unicode music symbols with ASCII, fix tempo marks, pedal brackets, naturals & labels."""
     replacements = {
         "♭": "b",
         "♯": "#",
@@ -108,6 +201,15 @@ def _sanitize_musicxml_text(xml_str: str) -> str:
 
     # Strip use-symbols="yes" on <kind> so Verovio renders ASCII chord text instead of SMuFL boxes
     cleaned = cleaned.replace('use-symbols="yes"', 'use-symbols="no"')
+
+    # Convert floating Ped. / * text expressions into clean horizontal pedal line brackets
+    cleaned = convert_pedal_text_to_brackets_musicxml(cleaned)
+
+    # Strip redundant <accidental>natural</accidental> tags already diatonic to the active key
+    try:
+        cleaned = strip_redundant_naturals_musicxml(cleaned)
+    except Exception as exc:
+        logger.warning("Skipping redundant-natural stripping due to XML error (%s).", exc)
 
     # Strip duplicate <direction>Tempo ... BPM</direction> or <metronome> blocks
     cleaned = re.sub(
@@ -136,6 +238,21 @@ def _sanitize_musicxml_text(xml_str: str) -> str:
     cleaned = re.sub(r"<part-name>Piano(?:\s*\([RL]H\))?</part-name>", "<part-name />", cleaned)
     cleaned = re.sub(r"<part-abbreviation>[^<]*</part-abbreviation>", "<part-abbreviation />", cleaned)
     return cleaned
+
+
+def _sanitize_mxl_archive_xml(mxl_path: Path) -> None:
+    """Apply MusicXML sanitization (pedal brackets, redundant naturals) inside an exported .mxl."""
+    import zipfile
+
+    tmp_path = mxl_path.with_suffix(".mxl.tmp")
+    with zipfile.ZipFile(str(mxl_path), "r") as zin, zipfile.ZipFile(str(tmp_path), "w", zipfile.ZIP_DEFLATED) as zout:
+        for item in zin.infolist():
+            data = zin.read(item.filename)
+            if item.filename.endswith((".xml", ".musicxml")) and "META-INF" not in item.filename:
+                sanitized = _sanitize_musicxml_text(data.decode("utf-8"))
+                data = sanitized.encode("utf-8")
+            zout.writestr(item, data)
+    tmp_path.replace(mxl_path)
 
 
 def score_to_musicxml_string(score: stream.Score, title_fallback: str | None = None) -> str:
@@ -357,6 +474,102 @@ def _write_neural_midi(
     pm.write(str(mid_path))
 
 
+def verify_mxl_octave_shifts(mxl_path: Path) -> tuple[int, int]:
+    """Verify matched <octave-shift> start/stop XML elements inside an exported .mxl archive."""
+    import xml.etree.ElementTree as ET
+    import zipfile
+
+    starts = 0
+    stops = 0
+    with zipfile.ZipFile(str(mxl_path), "r") as zf:
+        xml_names = [n for n in zf.namelist() if n.endswith((".xml", ".musicxml")) and "META-INF" not in n]
+        for xml_name in xml_names:
+            root = ET.fromstring(zf.read(xml_name))
+            for elem in root.iter():
+                tag = elem.tag.split("}")[-1]
+                if tag == "octave-shift":
+                    shift_type = elem.attrib.get("type", "")
+                    if shift_type in ("up", "down"):
+                        starts += 1
+                    elif shift_type == "stop":
+                        stops += 1
+    return starts, stops
+
+
+def write_grand_staff_midi_from_ir(ir: "PianoScoreIR", out_path: Path) -> Path:
+    """Write an editable 2-track pre-split RH/LH MIDI directly from PianoScoreIR (FR-9.2)."""
+    import pretty_midi
+
+    bpm = ir.tempo_map[0].bpm if ir.tempo_map else 120.0
+    sec_per_q = 60.0 / max(30.0, float(bpm))
+    pm = pretty_midi.PrettyMIDI(initial_tempo=bpm)
+
+    rh_inst = pretty_midi.Instrument(program=0, name="RightHand")
+    lh_inst = pretty_midi.Instrument(program=0, name="LeftHand")
+
+    def _add_voice_notes(target_inst: pretty_midi.Instrument, notes_with_abs: list[tuple[int, float, float, int]]) -> None:
+        # Deduplicate/prevent overlapping same-pitch notes for clean MuseScore/DAW import
+        by_pitch: dict[int, list[tuple[float, float, int]]] = {}
+        for pitch, start_s, end_s, vel in notes_with_abs:
+            if end_s <= start_s:
+                continue
+            by_pitch.setdefault(pitch, []).append((start_s, end_s, vel))
+        for pitch, segs in by_pitch.items():
+            segs.sort(key=lambda x: x[0])
+            cleaned: list[tuple[float, float, int]] = []
+            for s, e, v in segs:
+                if cleaned and s < cleaned[-1][1]:
+                    prev_s, _, prev_v = cleaned[-1]
+                    if s > prev_s + 0.01:
+                        cleaned[-1] = (prev_s, s, prev_v)
+                    else:
+                        continue
+                cleaned.append((s, e, v))
+            for s, e, v in cleaned:
+                target_inst.notes.append(
+                    pretty_midi.Note(
+                        velocity=max(1, min(127, int(v))),
+                        pitch=max(21, min(108, int(pitch))),
+                        start=float(max(0.0, s)),
+                        end=float(e),
+                    )
+                )
+
+    rh_raw: list[tuple[int, float, float, int]] = []
+    lh_raw: list[tuple[int, float, float, int]] = []
+    for m_ir in ir.measures:
+        for v in m_ir.rh_voices:
+            for n in v:
+                if n.tie_type in ("continue", "stop"):
+                    continue
+                s = (m_ir.start_q + n.onset_q) * sec_per_q
+                e = s + n.duration_q * sec_per_q
+                rh_raw.append((n.midi_pitch, s, e, n.velocity))
+        for v in m_ir.lh_voices:
+            for n in v:
+                if n.tie_type in ("continue", "stop"):
+                    continue
+                s = (m_ir.start_q + n.onset_q) * sec_per_q
+                e = s + n.duration_q * sec_per_q
+                lh_raw.append((n.midi_pitch, s, e, n.velocity))
+
+    _add_voice_notes(rh_inst, rh_raw)
+    _add_voice_notes(lh_inst, lh_raw)
+
+    # Attach CC64 sustain pedal spans to LeftHand track
+    for ps in ir.pedal_spans:
+        lh_inst.control_changes.append(pretty_midi.ControlChange(64, int(ps.value), float(max(0.0, ps.start_q * sec_per_q))))
+        lh_inst.control_changes.append(pretty_midi.ControlChange(64, 0, float(max(0.0, ps.end_q * sec_per_q))))
+    lh_inst.control_changes.sort(key=lambda c: c.time)
+
+    pm.instruments.append(rh_inst)
+    pm.instruments.append(lh_inst)
+    out_file = Path(out_path)
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+    pm.write(str(out_file))
+    return out_file
+
+
 def export_score(
     score: stream.Score,
     output_dir: Path,
@@ -365,20 +578,23 @@ def export_score(
     raw_midi_notes: list[RawNoteEvent] | None = None,
     pedal_events: list[PedalEvent] | None = None,
     tempo_bpm: float = 120.0,
+    display_title: str | None = None,
+    output_stem_max_length: int = 64,
 ) -> ExportResult:
     """Export a finalized Grand Staff Score to .mxl, .mid, and .pdf (cleaning temp SVGs/JPGs)."""
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     normalized_formats = {fmt.strip().lower().lstrip(".") for fmt in formats}
-    clean_stem = sanitize_output_filename(stem_name)
+    clean_stem = sanitize_output_filename(stem_name, max_length=output_stem_max_length)
     versioned_stem = next_versioned_stem(out_dir, clean_stem)
     result = ExportResult()
 
-    # Ensure proper score title & clean staff labels before writing .mxl
+    # Preserve full display_title separately from the truncated Windows-safe output_stem
     export_ready = copy.deepcopy(score)
     if export_ready.metadata is None:
         export_ready.metadata = metadata.Metadata()
-    export_ready.metadata.title = sanitize_score_title(export_ready.metadata.title, fallback=clean_stem)
+    resolved_title = display_title if display_title is not None else (export_ready.metadata.title or stem_name)
+    export_ready.metadata.title = sanitize_score_title(resolved_title, fallback=clean_stem)
     for p in export_ready.parts:
         if (p.partName or "").strip() in ("Piano (RH)", "Piano (LH)"):
             p.partName = ""
@@ -387,6 +603,10 @@ def export_score(
     if "mxl" in normalized_formats or "pdf" in normalized_formats:
         mxl_path = out_dir / f"{versioned_stem}.mxl"
         export_ready.write("mxl", fp=str(mxl_path))
+        _sanitize_mxl_archive_xml(mxl_path)
+        ox_starts, ox_stops = verify_mxl_octave_shifts(mxl_path)
+        if ox_starts != ox_stops:
+            logger.warning("Mismatched <octave-shift> tags in %s: starts=%d stops=%d", mxl_path.name, ox_starts, ox_stops)
         if "mxl" in normalized_formats:
             result.mxl_path = mxl_path
 

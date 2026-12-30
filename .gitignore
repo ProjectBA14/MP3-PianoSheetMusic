@@ -1,19 +1,31 @@
 # Generated outputs
 output/
 
-# Markdown docs (excluded except README.md)
+# Markdown docs (excluded per request)
+# Markdown docs (excluded except README.md and CHANGELOG.md)
 *.md
 !README.md
+!CHANGELOG.md
 
 # Caches & Python artifacts
 cache/
 .cache/
 .pytest_cache/
 __pycache__/
+*.pyc
 *.py[cod]
 
 # Local test audio & copyrighted reference sheets
 SongToTestWith/
-SongsToTestWith/
 Sheets/
 benchmark/
+benchmark/references/
+
+# Audio files, model weights & local secrets
+*.mp3
+*.wav
+*.flac
+*.pth
+*.ckpt
+*.pt
+.env
