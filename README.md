@@ -1,9 +1,5 @@
 # MP3-to-Piano Sheet Music Converter
 
-[](https://www.python.org/downloads/)
-[](CHANGELOG.md)
-[](#running-tests)
-
 A Python CLI and Tkinter desktop app that converts local audio (`.mp3`, `.wav`, `.flac`, `.ogg`, `.m4a`) and single-track YouTube links into playable Grand Staff piano sheet music (`.pdf`, `.mxl`) and MIDI (`.mid` plus a pre-split 2-track Right Hand / Left Hand `_grand_staff.mid`).
 
 Built primarily for **solo piano and keyboard recordings** (using ByteDance's `piano_transcription_inference`), with an experimental **full-mix mode** powered by `sweetcocoa/pop2piano` that runs on CPU without `essentia` or `resampy`.
